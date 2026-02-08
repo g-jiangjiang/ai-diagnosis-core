@@ -1,0 +1,241 @@
+package com.jiangjiang.diagnosis.domain.ticket.service;
+
+import com.jiangjiang.diagnosis.domain.engine.model.DiagnosisContext;
+import com.jiangjiang.diagnosis.domain.ticket.entity.Ticket;
+import com.jiangjiang.diagnosis.domain.ticket.entity.TicketFlowLog;
+import com.jiangjiang.diagnosis.domain.ticket.entity.TicketModule;
+import com.jiangjiang.diagnosis.domain.ticket.entity.TicketPriority;
+import com.jiangjiang.diagnosis.domain.ticket.repository.TicketFlowLogRepository;
+import com.jiangjiang.diagnosis.domain.ticket.repository.TicketHandlerRepository;
+import com.jiangjiang.diagnosis.domain.ticket.repository.TicketRepository;
+import com.jiangjiang.diagnosis.domain.user.repository.EmployeeRepository;
+import lombok.RequiredArgsConstructor;
+import lombok.extern.slf4j.Slf4j;
+import org.springframework.stereotype.Service;
+import reactor.core.publisher.Flux;
+import reactor.core.publisher.Mono;
+
+import java.time.LocalDateTime;
+
+/**
+ * 工单服务
+ */
+@Slf4j
+@Service
+@RequiredArgsConstructor
+public class TicketService {
+
+    private final TicketRepository ticketRepository;
+    private final TicketFlowLogRepository ticketFlowLogRepository;
+    private final TicketHandlerRepository ticketHandlerRepository;
+    private final EmployeeRepository employeeRepository;
+    private final TicketEventSink ticketEventSink;
+
+    /**
+     * 创建工单
+     */
+    public Mono<Ticket> createTicket(Ticket ticket) {
+        log.info(">>> 创建工单: {}", ticket.getTitle());
+
+        if (ticket.getTicketNo() == null) {
+            ticket.setTicketNo("TK-" + System.currentTimeMillis());
+        }
+        if (ticket.getStatus() == null) {
+            ticket.setStatus("PENDING");
+        }
+        if (ticket.getCreatedAt() == null) {
+            ticket.setCreatedAt(LocalDateTime.now());
+        }
+        if (ticket.getUpdatedAt() == null) {
+            ticket.setUpdatedAt(LocalDateTime.now());
+        }
+        if (ticket.getIsDeleted() == null) {
+            ticket.setIsDeleted(false);
+        }
+        if (ticket.getVersion() == null) {
+            ticket.setVersion(1);
+        }
+
+        Mono<Ticket> withAssignee$ = Mono.just(ticket);
+        if (ticket.getModule() != null) {
+            withAssignee$ = ticketHandlerRepository.findByModule(ticket.getModule())
+                    .map(handler -> {
+                        ticket.setAssigneeId(handler.getHandlerUserId());
+                        ticket.setAssigneeName(handler.getHandlerName());
+                        return ticket;
+                    })
+                    .switchIfEmpty(assignToAdmin(ticket));
+        } else {
+            withAssignee$ = assignToAdmin(ticket);
+        }
+
+        return withAssignee$
+                .flatMap(ticketRepository::save)
+                .flatMap(saved -> {
+                    TicketFlowLog flowLog = TicketFlowLog.builder()
+                            .ticketId(saved.getId())
+                            .operator("SYSTEM")
+                            .action("CREATED")
+                            .toState("PENDING")
+                            .remarks("工单创建成功")
+                            .createdAt(LocalDateTime.now())
+                            .build();
+                    return ticketFlowLogRepository.save(flowLog).thenReturn(saved);
+                })
+                .doOnSuccess(saved -> log.info(">>> 工单创建成功: {}", saved.getId()));
+    }
+
+    private Mono<Ticket> assignToAdmin(Ticket ticket) {
+        return employeeRepository.findByRole("ADMIN")
+                .next()
+                .map(admin -> {
+                    ticket.setAssigneeId(admin.getId());
+                    ticket.setAssigneeName(admin.getUsername());
+                    return ticket;
+                })
+                .defaultIfEmpty(ticket);
+    }
+
+    /**
+     * 从AI诊断上下文创建工单 - 携带完整对话内容
+     */
+    public Mono<Ticket> createTicketFromDiagnosis(DiagnosisContext ctx) {
+        log.info(">>> 从诊断上下文创建工单, 用户ID: {}", ctx.getUserId());
+
+        Ticket ticket = new Ticket();
+        ticket.setTenantCode(ctx.getTenantCode() != null ? ctx.getTenantCode() : "DEFAULT");
+        ticket.setTenantId(1L);
+        ticket.setUserId(ctx.getUserId());
+
+        String userMsg = ctx.getUserMessage();
+        String titleSource = userMsg;
+        if (userMsg.contains("===对话记录===")) {
+            titleSource = userMsg.split("===对话记录===")[0].replace("我要创建工单", "").trim();
+            if (titleSource.isEmpty()) {
+                titleSource = "用户工单请求";
+            }
+        }
+        ticket.setTitle(titleSource.length() > 50 ? titleSource.substring(0, 50) + "..." : titleSource);
+
+        StringBuilder description = new StringBuilder();
+        description.append("【用户请求】\n").append(userMsg).append("\n\n");
+
+        if (ctx.getExecutionLog() != null && !ctx.getExecutionLog().isEmpty()) {
+            description.append("【执行日志】\n");
+            for (String logItem : ctx.getExecutionLog()) {
+                description.append(logItem).append("\n");
+            }
+            description.append("\n");
+        }
+
+        if (ctx.getAiAnalysisSummary() != null) {
+            description.append("【AI分析】\n").append(ctx.getAiAnalysisSummary()).append("\n\n");
+        }
+        if (ctx.getSuggestedSolution() != null) {
+            description.append("【建议方案】\n").append(ctx.getSuggestedSolution()).append("\n");
+        }
+
+        ticket.setDescription(description.toString());
+        ticket.setAiAnalysisSummary(ctx.getAiAnalysisSummary());
+        ticket.setAiAnalysis(ctx.getSuggestedSolution());
+        ticket.setStatus("PENDING");
+        ticket.setPriority(TicketPriority.MEDIUM);
+        ticket.setModule(TicketModule.OTHER);
+        ticket.setIsDeleted(false);
+        ticket.setVersion(1);
+        ticket.setCreatedAt(LocalDateTime.now());
+        ticket.setUpdatedAt(LocalDateTime.now());
+        ticket.setTicketNo("AI-" + System.currentTimeMillis());
+        ticket.setSource("AI_AGENT");
+
+        return createTicket(ticket);
+    }
+
+    /**
+     * 获取用户工单列表
+     */
+    public Flux<Ticket> getUserTickets(Long userId) {
+        return ticketRepository.findByUserIdOrderByIdDesc(userId);
+    }
+
+    /**
+     * 获取分配给处理人的工单
+     */
+    public Flux<Ticket> getAssignedTickets(Long assigneeId) {
+        return ticketRepository.findByAssigneeIdOrderByIdDesc(assigneeId);
+    }
+
+    /**
+     * 获取所有工单 (管理员)
+     */
+    public Flux<Ticket> getAllTickets() {
+        return ticketRepository.findByIsDeletedFalseOrderByIdDesc();
+    }
+
+    /**
+     * 搜索工单
+     */
+    public Flux<Ticket> searchTickets(String keyword) {
+        if (keyword == null || keyword.isBlank()) {
+            return getAllTickets();
+        }
+        return ticketRepository.searchByKeyword(keyword);
+    }
+
+    /**
+     * 获取工单详情
+     */
+    public Mono<Ticket> getTicketById(Long id) {
+        return ticketRepository.findById(id);
+    }
+
+    /**
+     * 更新工单
+     */
+    public Mono<Ticket> updateTicket(Long id, Ticket updates) {
+        return ticketRepository.findById(id)
+                .flatMap(ticket -> {
+                    if (updates.getTitle() != null) {
+                        ticket.setTitle(updates.getTitle());
+                    }
+                    if (updates.getDescription() != null) {
+                        ticket.setDescription(updates.getDescription());
+                    }
+                    if (updates.getPriority() != null) {
+                        ticket.setPriority(updates.getPriority());
+                    }
+                    if (updates.getModule() != null) {
+                        ticket.setModule(updates.getModule());
+                    }
+                    if (updates.getStatus() != null) {
+                        ticket.setStatus(updates.getStatus());
+                    }
+                    if (updates.getIsBug() != null) {
+                        ticket.setIsBug(updates.getIsBug());
+                    }
+                    ticket.setUpdatedAt(LocalDateTime.now());
+                    return ticketRepository.save(ticket);
+                });
+    }
+
+    /**
+     * 回复工单
+     */
+    public Mono<TicketFlowLog> replyTicket(Long ticketId, String content, Long operatorId) {
+        TicketFlowLog flowLog = TicketFlowLog.builder()
+                .ticketId(ticketId)
+                .operator(operatorId != null ? operatorId.toString() : "USER")
+                .action("REPLY")
+                .remarks(content)
+                .createdAt(LocalDateTime.now())
+                .build();
+        return ticketFlowLogRepository.save(flowLog);
+    }
+
+    /**
+     * 获取工单流程日志
+     */
+    public Flux<TicketFlowLog> getTicketFlows(Long ticketId) {
+        return ticketFlowLogRepository.findByTicketIdOrderByCreatedAtDesc(ticketId);
+    }
+}

@@ -1,0 +1,60 @@
+server:
+  port: 8080
+  shutdown: graceful
+
+spring:
+  application:
+    name: ai-diagnosis-core
+
+  # 1. 业务主库
+  r2dbc:
+    url: r2dbc:postgresql://localhost:5432/diagnosis_db
+    username: postgres
+    password: password
+    pool:
+      initial-size: 5
+      max-size: 20
+
+  # 2. 向量库 (AI 专用)
+  datasource:
+    url: jdbc:postgresql://localhost:5432/diagnosis_db
+    username: postgres
+    password: password
+    driver-class-name: org.postgresql.Driver
+  
+  # 4. 初始化配置
+  sql:
+    init:
+      mode: always
+      schema-locations: classpath:schema.sql
+
+  # 3. AI 模型配置
+  ai:
+    dashscope:
+      api-key: ${DASHSCOPE_API_KEY:sk-placeholder-for-local-test}
+      chat:
+        model: qwen-vl-plus
+
+    # 向量库配置
+    vectorstore:
+      pgvector:
+        index-type: HNSW
+        dimension: 1536
+        distance-type: COSINE_DISTANCE
+
+
+  cloud:
+    aws:
+      s3:
+        endpoint: http://localhost:9000
+        public-endpoint: https://659a265c.r29.cpolar.top
+        access-key: minioadmin
+        secret-key: minioadmin
+        bucket: diagnosis-files
+        region: us-east-1
+
+logging:
+  level:
+    root: INFO
+    org.springframework.r2dbc: INFO
+    reactor.blockhound: ERROR
