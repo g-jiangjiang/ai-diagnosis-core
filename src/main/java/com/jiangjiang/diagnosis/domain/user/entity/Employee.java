@@ -22,6 +22,9 @@ public class Employee {
     @Column("employee_id")
     private String employeeId; // e.g., EMP-001
 
+    @org.springframework.data.annotation.Transient
+    private String token;
+
     @Column("created_at")
     private LocalDateTime createdAt;
 

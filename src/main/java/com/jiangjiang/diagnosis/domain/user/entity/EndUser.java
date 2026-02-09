@@ -28,4 +28,10 @@ public class EndUser {
 
     @Column("tenant_id")
     private Long tenantId;
+
+    @Column("is_vip")
+    private Boolean isVip;
+
+    @org.springframework.data.annotation.Transient
+    private String token;
 }

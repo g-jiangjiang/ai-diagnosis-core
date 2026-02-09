@@ -3,18 +3,21 @@ package com.jiangjiang.diagnosis.domain.engine.service;
 import com.jiangjiang.diagnosis.domain.engine.model.DiagnosisContext;
 import com.jiangjiang.diagnosis.domain.engine.model.DiagnosisEvent;
 import com.jiangjiang.diagnosis.domain.knowledge.service.VectorService;
+import com.jiangjiang.diagnosis.domain.knowledge.service.KnowledgeService;
 import com.jiangjiang.diagnosis.domain.ticket.service.TicketService;
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.ai.chat.client.ChatClient;
 import org.springframework.ai.chat.client.advisor.MessageChatMemoryAdvisor;
-import org.springframework.ai.chat.memory.ChatMemory;
-import org.springframework.ai.chat.messages.AssistantMessage;
-import org.springframework.ai.chat.messages.UserMessage;
+import org.springframework.ai.document.Document;
+import org.springframework.ai.model.function.FunctionCallback;
 import org.springframework.stereotype.Service;
 import reactor.core.publisher.Flux;
 
+import java.util.concurrent.atomic.AtomicBoolean;
+
 import java.util.stream.Collectors;
+import java.util.List;
 
 /**
  * 诊断编排器 - 负责处理用户对话流程
@@ -25,10 +28,10 @@ import java.util.stream.Collectors;
 public class DiagnosisOrchestrator {
 
         private final ChatClient chatClient;
-        private final ChatMemory chatMemory;
         private final VectorService vectorService;
         private final IntentRouter intentRouter;
         private final TicketService ticketService;
+        private final KnowledgeService knowledgeService;
 
         /**
          * 流式诊断入口
@@ -46,11 +49,15 @@ public class DiagnosisOrchestrator {
          * 根据意图分发处理
          */
         private Flux<DiagnosisEvent> dispatchIntent(DiagnosisContext ctx) {
+                // 使用处理后的纯净消息进行意图分类，避免历史记录干扰
                 IntentRouter.Intent intent = intentRouter.classify(ctx.getUserMessage());
-                log.info(">>> 识别到意图: {}", intent);
+                log.info(">>> 识别到意图: {}, 消息内容: {}", intent, ctx.getUserMessage());
 
                 if (intent == IntentRouter.Intent.CHIT_CHAT) {
                         return handleChitChat(ctx);
+                }
+                if (intent == IntentRouter.Intent.KNOWLEDGE_QUERY) {
+                        return handleKnowledgeQuery(ctx);
                 }
                 if (intent == IntentRouter.Intent.HANDOVER) {
                         return handleHandover(ctx);
@@ -95,47 +102,59 @@ public class DiagnosisOrchestrator {
          * 流式 AI 响应
          */
         private Flux<DiagnosisEvent> streamAiResponse(DiagnosisContext ctx, String knowledge) {
+                // 诊断顾问执行手册 - 以原则驱动行为，而非碎片禁令
                 String systemPrompt = """
-                                你是一名 SaaS CRM 系统的智能售后顾问。
-                                你的目标是协助用户解决问题，或通过工具查询数据。
+                                # 角色定义
+                                你是 SaaS CRM 系统的资深售后诊断专家。你通过分析用户反馈和检索系统数据来定位问题根因。
 
-                                【核心原则】
-                                1. **诊断优先**：仔细分析用户问题，结合业务知识提供解决方案。
-                                2. **友好对话**：语气自然、专业、乐于助人。
-                                3. **使用工具**：如果需要查询数据（如客户信息），请直接调用工具，不要犹豫。
+                                # 执行核心准则
+                                1. 【全中文原则】：你必须全程使用简体中文。禁止在回复中夹杂英文单词（专有名词除外）。
+                                2. 【行动导向原则】：一旦识别到具体的业务实体（人、手机号、企业），必须立即调用 `customerQueryFunction` 工具查询实时状态。严禁在回复中预告或播报你要查询的行为。
+                                3. 【指代消歧原则】：充分利用历史背景（最近30条记录）解析“他/我/那个”具体指代谁。回复中禁止使用任何虚拟示例名（如“桑木”）。
+                                4. 【按需止损原则】：只有当以下情况发生时，才允许调用 `suggestTicketFunction` 工具：
+                                   - 工具返回数据明确指示无法自动处理（如 NotFound, Error）。
+                                   - 诊断逻辑确认需要人工介入或后台专家修改配置。
+                                   - 注意：调用该工具后，请搭配回复：“建议您创建一个售后工单，由后台专家协助处理。”
 
-                                【知识库】:
-                                %s
+                                # 沟通风格
+                                专业、精练、直接。直接给出诊断结论或下一步数据需求，不要重复用户已描述的情况。
+                                """
+                                .formatted();
 
-                                请直接用自然语言回复用户。不要输出 JSON。
-                                """.formatted(knowledge);
+                log.info("正在执行 AI 诊断: session={}", ctx.getSessionId());
 
-                log.info("正在诊断会话: {}", ctx.getSessionId());
-
+                java.util.concurrent.atomic.AtomicBoolean suggestTicketCalled = new java.util.concurrent.atomic.AtomicBoolean(
+                                false);
                 String conversationId = ctx.getSessionId();
-                chatMemory.add(conversationId, new UserMessage(ctx.getUserMessage()));
                 StringBuilder fullResponseBuilder = new StringBuilder();
 
                 return chatClient.prompt()
                                 .system(systemPrompt)
                                 .user(ctx.getUserMessage())
                                 .functions("customerQueryFunction")
+                                .functions(createTicketSignalCallback(suggestTicketCalled))
                                 .advisors(a -> a
                                                 .param(MessageChatMemoryAdvisor.CHAT_MEMORY_CONVERSATION_ID_KEY,
-                                                                ctx.getSessionId())
-                                                .param(MessageChatMemoryAdvisor.CHAT_MEMORY_RETRIEVE_SIZE_KEY, 100))
+                                                                conversationId)
+                                                .param(MessageChatMemoryAdvisor.CHAT_MEMORY_RETRIEVE_SIZE_KEY, 30))
                                 .stream()
                                 .content()
                                 .doOnNext(token -> {
                                         if (token != null)
                                                 fullResponseBuilder.append(token);
                                 })
-                                .doOnComplete(() -> {
-                                        String fullResponse = fullResponseBuilder.toString();
-                                        log.info("流处理完成，保存到记忆: {}", fullResponse);
-                                        chatMemory.add(conversationId, new AssistantMessage(fullResponse));
-                                })
-                                .map(DiagnosisEvent::text);
+                                .map(DiagnosisEvent::text)
+                                .concatWith(Flux.defer(() -> {
+                                        // 响应结束后，识别函数调用信号（元数据信号）
+                                        if (suggestTicketCalled.get()) {
+                                                return Flux.just(DiagnosisEvent.builder()
+                                                                .type(DiagnosisEvent.Type.TEXT)
+                                                                .content("") // 仅传递信号，不追回文本
+                                                                .metadata(java.util.Map.of("suggestTicket", true))
+                                                                .build());
+                                        }
+                                        return Flux.empty();
+                                }));
         }
 
         /**
@@ -145,6 +164,58 @@ public class DiagnosisOrchestrator {
                 return Flux.just(
                                 DiagnosisEvent.state("快速路径: 闲聊"),
                                 DiagnosisEvent.text("您好！我是 CRM 智能助理。请告诉我您遇到的具体业务问题，我会尽力帮您解决。"));
+        }
+
+        /**
+         * 处理知识咨询 - RAG 检索知识库
+         */
+        private Flux<DiagnosisEvent> handleKnowledgeQuery(DiagnosisContext ctx) {
+                log.info(">>> 知识库检索模式");
+
+                // 1. 搜索知识库
+                List<Document> docs = knowledgeService.search(ctx.getUserMessage(), 3);
+
+                if (docs.isEmpty()) {
+                        return Flux.just(
+                                        DiagnosisEvent.state("未找到相关知识"),
+                                        DiagnosisEvent.text("抱歉，我没有找到相关文档。\n\n"),
+                                        DiagnosisEvent.text("您可以换个方式描述问题，或者转人工客服获取帮助。"),
+                                        DiagnosisEvent.done());
+                }
+
+                // 2. 格式化知识库文档
+                String context = knowledgeService.formatDocuments(docs);
+                String sources = knowledgeService.getSourcesText(docs);
+
+                // 3. RAG Prompt
+                String ragPrompt = String.format("""
+                                你是一个专业的客服助手。请根据以下知识库文档回答用户问题。
+
+                                知识库内容：
+                                %s
+
+                                用户问题：%s
+
+                                要求：
+                                1. 优先使用知识库内容回答
+                                2. 回答要准确、简洁、易懂
+                                3. 可以适当补充说明，但不要编造知识库中没有的内容
+                                4. 如果知识库内容不足以回答问题，请如实说明
+
+                                请直接给出回答，不要重复用户问题。
+                                """, context, ctx.getUserMessage());
+
+                // 4. LLM 生成回答
+                return Flux.just(DiagnosisEvent.state("正在生成回答..."))
+                                .concatWith(
+                                                chatClient.prompt()
+                                                                .user(ragPrompt)
+                                                                .stream()
+                                                                .content()
+                                                                .map(DiagnosisEvent::text))
+                                .concatWith(Flux.just(
+                                                DiagnosisEvent.text(String.format("\\n\\n📚 **参考来源**: %s", sources)),
+                                                DiagnosisEvent.done()));
         }
 
         /**
@@ -185,6 +256,36 @@ public class DiagnosisOrchestrator {
                                                                                                                                 "ticketNo",
                                                                                                                                 (Object) ticket.getTicketNo()))
                                                                                                 .build())));
+        }
+
+        /**
+         * 优雅地创建一个工单建议信号回调
+         * 通过函数信号而非文本标签实现 UI 交互，是更标准的 Agent 架构实践
+         */
+        private FunctionCallback createTicketSignalCallback(AtomicBoolean called) {
+                return new FunctionCallback() {
+                        @Override
+                        public String getName() {
+                                return "suggestTicketFunction";
+                        }
+
+                        @Override
+                        public String getDescription() {
+                                return "诊断无法解决时建议创建工单";
+                        }
+
+                        @Override
+                        public String getInputTypeSchema() {
+                                return "{\"type\":\"string\"}";
+                        }
+
+                        @Override
+                        public String call(String reason) {
+                                log.info(">>> AI 发信号建议建工单，原因: {}", reason);
+                                called.set(true);
+                                return "OK";
+                        }
+                };
         }
 
         /**

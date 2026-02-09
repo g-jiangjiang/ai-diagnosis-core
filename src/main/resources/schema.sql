@@ -49,7 +49,8 @@ CREATE TABLE tickets (
     -- 审计时间
     created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
     updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
-    resolved_at TIMESTAMP
+    resolved_at TIMESTAMP,
+    conversation_history TEXT
 );
 
 -- 4. 创建 Ticket Handlers 表
@@ -84,6 +85,7 @@ CREATE TABLE IF NOT EXISTS end_users (
     password_hash VARCHAR(255) NOT NULL,
     email VARCHAR(100),
     tenant_id BIGINT DEFAULT 1,
+    is_vip BOOLEAN DEFAULT FALSE,
     real_name VARCHAR(100),
     created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
     updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
@@ -110,8 +112,8 @@ INSERT INTO ticket_handlers (module, handler_user_id, handler_name) VALUES
 -- 8. 初始化数据 (Users)
 -- Password "password" -> $2a$10$PrI5Gk9L.tSZiW9FXhTS8O8Mz9E97k2FZbFvGffaSsiT0lB.eTKLy
 
-INSERT INTO end_users (username, password_hash, email, real_name, tenant_id)
-VALUES ('alex', '$2a$10$oaIUzti33CXc78VkL3nOJe/cUfHGgwPFaWasXgADnSMTEpoXU.iK.', 'alex@example.com', 'Alex Customer', 1);
+INSERT INTO end_users (username, password_hash, email, real_name, tenant_id, is_vip)
+VALUES ('alex', '$2a$10$oaIUzti33CXc78VkL3nOJe/cUfHGgwPFaWasXgADnSMTEpoXU.iK.', 'alex@example.com', 'Alex Customer', 1, TRUE);
 
 INSERT INTO employees (username, password_hash, role, employee_id)
 VALUES ('support', '$2a$10$oaIUzti33CXc78VkL3nOJe/cUfHGgwPFaWasXgADnSMTEpoXU.iK.', 'SUPPORT', 'EMP-001');
@@ -134,3 +136,11 @@ CREATE TABLE IF NOT EXISTS vector_store (
     embedding vector(1536)
 );
 CREATE INDEX ON vector_store USING HNSW (embedding vector_cosine_ops);
+
+-- 11. 登录令牌持久化 (解决后端重启强制登录问题)
+CREATE TABLE IF NOT EXISTS user_tokens (
+    token VARCHAR(255) PRIMARY KEY,
+    user_id VARCHAR(64) NOT NULL,
+    created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+);
+CREATE INDEX idx_user_tokens_user_id ON user_tokens(user_id);

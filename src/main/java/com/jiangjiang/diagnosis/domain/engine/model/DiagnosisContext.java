@@ -16,8 +16,12 @@ public class DiagnosisContext implements Serializable {
     private String sessionId; // 会话ID (前端生成或暂时用 UUID)
     private Long userId; // 提问用户
     private String tenantCode; // 租户标识
+    private Boolean isVip; // VIP 用户标识
 
-    // 用户当前输入
+    // 原始用户输入 (可能包含前端合并的历史记录，用于管理端展示)
+    private String rawUserMessage;
+
+    // 处理后的纯净消息 (仅包含当前 turn 的用户提问，用于 AI 逻辑)
     private String userMessage;
 
     // 意图 (由 Router 填充)
@@ -34,6 +38,18 @@ public class DiagnosisContext implements Serializable {
     // 扩展字段 (存放比如图片 URL list)
     // 扩展字段 (存放比如图片 URL list)
     private Map<String, Object> metadata;
+
+    // 前端直接传入的 AI 分析结果（用于创建工单）
+    private String aiAnalysisSummaryInput;
+    private String aiAnalysisInput; // 详细分析
+    // 前端直接传入的用户问题描述
+    private String userProblemInput;
+    // 前端传入的建议方案
+    private String suggestedSolutionInput;
+    // 前端传入的可能根因
+    private String possibleRootCauseInput;
+    // 前端传入的可信度
+    private Double confidenceScoreInput;
 
     // 执行日志/Trace (用于前端 Debug)
     @Builder.Default

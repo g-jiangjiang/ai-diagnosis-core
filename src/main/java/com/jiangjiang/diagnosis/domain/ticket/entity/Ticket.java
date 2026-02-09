@@ -111,6 +111,9 @@ public class Ticket {
     @Column("resolved_at")
     private LocalDateTime resolvedAt;
 
+    @Column("conversation_history")
+    private String conversationHistory;
+
     public void setAttachmentsStr(String jsonString) {
         if (jsonString != null && !jsonString.isEmpty()) {
             this.attachments = Json.of(jsonString);

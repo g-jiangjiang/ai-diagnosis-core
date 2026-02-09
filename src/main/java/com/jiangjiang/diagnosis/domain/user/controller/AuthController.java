@@ -25,6 +25,8 @@ public class AuthController {
     private EmployeeRepository employeeRepository;
     @Autowired
     private PasswordEncoder passwordEncoder;
+    @Autowired
+    private com.jiangjiang.diagnosis.common.security.SimpleTokenService tokenService;
 
     @PostMapping("/login/user")
     public Mono<Result<EndUser>> loginUser(@RequestBody LoginRequest request) {
@@ -32,18 +34,22 @@ public class AuthController {
         log.info("Login User attempting: {}", request.getUsername());
 
         return endUserRepository.findByUsername(request.getUsername())
-                .map(u -> {
+                .flatMap(u -> {
                     boolean match = passwordEncoder.matches(rawPwd, u.getPasswordHash());
                     if (!match) {
                         log.warn("Password mismatch for user: {}", request.getUsername());
-                        // For security, usually we don't say "Wrong Password", but for debugging valid
-                        // user:
-                        return Result.<EndUser>error(401, "密码错误");
+                        return Mono.just(Result.<EndUser>error(401, "密码错误"));
                     }
                     u.setPasswordHash(null); // Hide hash
-                    return Result.success(u);
+
+                    // Generate Token Reactive
+                    return tokenService.generateToken(u.getId().toString())
+                            .map(token -> {
+                                u.setToken(token);
+                                return Result.success(u);
+                            });
                 })
-                .defaultIfEmpty(Result.error(401, "用户不存在"));
+                .defaultIfEmpty(Result.<EndUser>error(401, "用户不存在"));
     }
 
     @PostMapping("/login/admin")
@@ -53,11 +59,15 @@ public class AuthController {
 
         return employeeRepository.findByUsername(request.getUsername())
                 .filter(u -> passwordEncoder.matches(rawPwd, u.getPasswordHash()))
-                .map(u -> {
+                .flatMap(u -> {
                     u.setPasswordHash(null); // Hide hash
-                    return Result.success(u);
+                    return tokenService.generateToken(u.getId().toString())
+                            .map(token -> {
+                                u.setToken(token);
+                                return Result.success(u);
+                            });
                 })
-                .defaultIfEmpty(Result.error(401, "管理员账号或密码错误"));
+                .defaultIfEmpty(Result.<Employee>error(401, "管理员账号或密码错误"));
     }
 
     @Data

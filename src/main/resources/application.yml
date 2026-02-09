@@ -25,8 +25,14 @@ spring:
   # 4. 初始化配置
   sql:
     init:
-      mode: always
+      mode: never # 禁止每次启动重置数据库
       schema-locations: classpath:schema.sql
+  
+  # 5. 文件上传配置
+  servlet:
+    multipart:
+      max-file-size: 1MB
+      max-request-size: 1MB
 
   # 3. AI 模型配置
   ai:

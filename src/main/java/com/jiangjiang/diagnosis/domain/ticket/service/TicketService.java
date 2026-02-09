@@ -29,7 +29,6 @@ public class TicketService {
     private final TicketFlowLogRepository ticketFlowLogRepository;
     private final TicketHandlerRepository ticketHandlerRepository;
     private final EmployeeRepository employeeRepository;
-    private final TicketEventSink ticketEventSink;
 
     /**
      * 创建工单
@@ -109,37 +108,106 @@ public class TicketService {
 
         String userMsg = ctx.getUserMessage();
         String titleSource = userMsg;
-        if (userMsg.contains("===对话记录===")) {
+
+        // 优先使用前端传入的结构化问题描述
+        if (ctx.getUserProblemInput() != null && !ctx.getUserProblemInput().isEmpty()) {
+            titleSource = ctx.getUserProblemInput();
+        } else if (userMsg != null && userMsg.contains("===对话记录===")) {
             titleSource = userMsg.split("===对话记录===")[0].replace("我要创建工单", "").trim();
-            if (titleSource.isEmpty()) {
-                titleSource = "用户工单请求";
-            }
+        } else if ("我要创建工单".equals(userMsg)) {
+            titleSource = "售后工单请求";
         }
+
+        if (titleSource == null || titleSource.isBlank()) {
+            titleSource = "用户工单请求";
+        }
+        // 设置工单标题
         ticket.setTitle(titleSource.length() > 50 ? titleSource.substring(0, 50) + "..." : titleSource);
 
-        StringBuilder description = new StringBuilder();
-        description.append("【用户请求】\n").append(userMsg).append("\n\n");
-
-        if (ctx.getExecutionLog() != null && !ctx.getExecutionLog().isEmpty()) {
-            description.append("【执行日志】\n");
-            for (String logItem : ctx.getExecutionLog()) {
-                description.append(logItem).append("\n");
+        // 1. 设置原始描述 (仅保留用户问题核心)
+        String userProblem = ctx.getUserProblemInput();
+        if (userProblem == null || userProblem.isEmpty()) {
+            // 如果前端没有显式传递提取好的问题，则从原始消息中剥离对话记录标记作为描述
+            if (userMsg != null && userMsg.contains("===对话记录===")) {
+                userProblem = userMsg.split("===对话记录===")[0].trim();
+            } else {
+                userProblem = userMsg;
             }
-            description.append("\n");
+        }
+        ticket.setDescription(userProblem);
+
+        // 2. 设置完整对话记录 (优先使用显式传递的历史，否则使用原始消息)
+        String history = "";
+        if (ctx.getMetadata() != null) {
+            history = (String) ctx.getMetadata().get("conversationHistory");
+        }
+        if (history == null || history.isEmpty()) {
+            history = userMsg;
+        }
+        ticket.setConversationHistory(history);
+
+        // 3. 提取 AI 分析详情
+        String aiAnalysis = ctx.getAiAnalysisInput();
+        if (aiAnalysis == null)
+            aiAnalysis = "";
+
+        if (aiAnalysis.isEmpty() && history != null && history.contains("[AI助手]:")) {
+            // 尝试从对话历史中提取最后一条 AI 回复
+            String[] parts = history.split("\\[AI助手\\]:");
+            if (parts.length > 1) {
+                String lastAiReply = parts[parts.length - 1].trim();
+                if (lastAiReply.contains("[用户]:")) {
+                    lastAiReply = lastAiReply.split("\\[用户\\]:")[0].trim();
+                }
+                aiAnalysis = lastAiReply;
+            }
+        }
+        if (aiAnalysis == null || aiAnalysis.isEmpty()) {
+            aiAnalysis = ctx.getAiAnalysisSummary();
         }
 
-        if (ctx.getAiAnalysisSummary() != null) {
-            description.append("【AI分析】\n").append(ctx.getAiAnalysisSummary()).append("\n\n");
+        // 4. 提取建议方案
+        String suggestedSolution = ctx.getSuggestedSolutionInput();
+        if (suggestedSolution == null || suggestedSolution.isEmpty()) {
+            suggestedSolution = ctx.getSuggestedSolution();
         }
-        if (ctx.getSuggestedSolution() != null) {
-            description.append("【建议方案】\n").append(ctx.getSuggestedSolution()).append("\n");
+        if ((suggestedSolution == null || suggestedSolution.isEmpty()) && aiAnalysis != null) {
+            suggestedSolution = aiAnalysis;
         }
 
-        ticket.setDescription(description.toString());
-        ticket.setAiAnalysisSummary(ctx.getAiAnalysisSummary());
-        ticket.setAiAnalysis(ctx.getSuggestedSolution());
+        // 5. 其他 AI 字段
+        String aiAnalysisSummary = ctx.getAiAnalysisSummaryInput();
+        if (aiAnalysisSummary == null && aiAnalysis != null) {
+            aiAnalysisSummary = aiAnalysis.length() > 100 ? aiAnalysis.substring(0, 97) + "..." : aiAnalysis;
+        }
+
+        String possibleRootCause = ctx.getPossibleRootCauseInput();
+        if (possibleRootCause == null || possibleRootCause.isEmpty()) {
+            possibleRootCause = "需人工进一步排查";
+        }
+
+        java.math.BigDecimal confidenceScore = java.math.BigDecimal.valueOf(0.85); // Default
+        if (ctx.getConfidenceScoreInput() != null) {
+            confidenceScore = java.math.BigDecimal.valueOf(ctx.getConfidenceScoreInput());
+        } else if (ctx.getConfidenceScore() != null) {
+            confidenceScore = java.math.BigDecimal.valueOf(ctx.getConfidenceScore());
+        }
+
+        ticket.setAiAnalysis(aiAnalysis);
+        ticket.setAiAnalysisSummary(aiAnalysisSummary);
+        ticket.setSuggestedSolution(suggestedSolution);
+        ticket.setPossibleRootCause(possibleRootCause);
+        ticket.setConfidenceScore(confidenceScore);
+
         ticket.setStatus("PENDING");
-        ticket.setPriority(TicketPriority.MEDIUM);
+
+        // VIP 用户自动设置 HIGH 优先级
+        if (ctx.getIsVip() != null && ctx.getIsVip()) {
+            ticket.setPriority(TicketPriority.HIGH);
+        } else {
+            ticket.setPriority(TicketPriority.MEDIUM);
+        }
+
         ticket.setModule(TicketModule.OTHER);
         ticket.setIsDeleted(false);
         ticket.setVersion(1);

@@ -17,22 +17,64 @@ public class OrderQueryTool implements Function<OrderQueryTool.Request, OrderQue
     public Response apply(Request request) {
         log.info(">>> [Tool] AI 查询业务订单: {}", request.orderNo());
 
-        // 模拟查 ERP 数据库
-        // 实际场景：注入 OrderRepository (R2DBC) 或 FeignClient
-        String status = "已发货";
-        String remark = "物流正常";
+        try {
+            // 1. 参数验证
+            if (request.orderNo() == null || request.orderNo().trim().isEmpty()) {
+                log.warn("订单号为空");
+                return errorResponse(request.orderNo(), "订单号不能为空");
+            }
 
-        // 模拟一些业务逻辑
-        if (request.orderNo().contains("ERR")) {
-            status = "异常挂起";
-            remark = "库存不足，缺货 SKU: 100-200";
-        } else if (request.orderNo().contains("PEND")) {
-            status = "待审核";
-            remark = "该订单金额超过 100万，需财务总监审批";
+            // 2. 模拟查 ERP 数据库
+            // 实际场景：注入 OrderRepository (R2DBC) 或 WebClient
+
+            // 模拟超时场景
+            if (request.orderNo().contains("TIMEOUT")) {
+                log.error("订单查询超时: {}", request.orderNo());
+                return errorResponse(request.orderNo(), "订单系统繁忙，查询超时，请稍后重试或转人工处理");
+            }
+
+            // 模拟 404 场景
+            if (request.orderNo().contains("404") || request.orderNo().contains("NOTFOUND")) {
+                log.warn("订单不存在: {}", request.orderNo());
+                return errorResponse(request.orderNo(), "未找到该订单，请检查订单号是否正确");
+            }
+
+            // 模拟 500 服务器错误
+            if (request.orderNo().contains("500") || request.orderNo().contains("ERROR")) {
+                log.error("订单系统错误: {}", request.orderNo());
+                return errorResponse(request.orderNo(), "订单系统暂时繁忙，请稍后重试或转人工处理");
+            }
+
+            // 3. 正常业务逻辑
+            String status = "已发货";
+            String remark = "物流正常";
+
+            if (request.orderNo().contains("ERR")) {
+                status = "异常挂起";
+                remark = "库存不足，缺货 SKU: 100-200";
+            } else if (request.orderNo().contains("PEND")) {
+                status = "待审核";
+                remark = "该订单金额超过 100万，需财务总监审批";
+            }
+
+            log.info("<<< [Tool] 业务返回: {} - {}", status, remark);
+            return new Response(request.orderNo(), status, remark, true);
+
+        } catch (Exception e) {
+            log.error("订单查询异常: {}", request.orderNo(), e);
+            return errorResponse(request.orderNo(), "查询失败：" + e.getMessage() + "，建议转人工处理");
         }
+    }
 
-        log.info("<<< [Tool] 业务返回: {} - {}", status, remark);
-        return new Response(request.orderNo(), status, remark);
+    /**
+     * 构建错误响应
+     */
+    private Response errorResponse(String orderNo, String errorMessage) {
+        return new Response(
+                orderNo != null ? orderNo : "未知",
+                "查询失败",
+                errorMessage,
+                false);
     }
 
     // 告诉 LLM 这个工具怎么用
@@ -41,6 +83,11 @@ public class OrderQueryTool implements Function<OrderQueryTool.Request, OrderQue
             @JsonPropertyDescription("订单编号 (例如: SO-2024001, ORDER-999)") String orderNo) {
     }
 
-    public record Response(String orderNo, String status, String systemRemark) {
+    public record Response(
+            String orderNo,
+            String status,
+            String systemRemark,
+            boolean success // 标识查询是否成功
+    ) {
     }
 }

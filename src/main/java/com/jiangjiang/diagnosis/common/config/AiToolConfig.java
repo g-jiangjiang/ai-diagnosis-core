@@ -17,9 +17,19 @@ public class AiToolConfig {
      * 函数名 customerQueryFunction 对应 Orchestrator 里的调用名
      */
     @Bean
-    @Description("根据关键词查询 CRM 系统中的客户档案、状态和归属信息")
+    @Description("【核心工具】当对话中出现客户姓名、手机号或公司名时，必须立即调用此工具查询实时档案、状态及潜在冲突原因，以支持业务诊断。")
     public java.util.function.Function<CustomerTool.Request, CustomerTool.Response> customerQueryFunction() {
         return new CustomerTool();
+    }
+
+    /**
+     * 虚拟工具：用于触发“建议创建工单”的信号
+     * AI 调用此工具即代表其判定当前问题需要人工介入，代码将拦截此信号并弹出 UI 按钮
+     */
+    @Bean
+    @Description("当诊断陷入僵局、工具返回异常或确认无法通过自动化手段解决问题时，调用此工具向用户推荐创建售后工单。")
+    public java.util.function.Function<String, String> suggestTicketFunction() {
+        return reason -> "已接收工单建议信号，正在准备 UI 响应。原因: " + reason;
     }
 
     @Bean
