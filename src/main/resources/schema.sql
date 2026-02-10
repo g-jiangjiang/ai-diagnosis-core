@@ -121,6 +121,29 @@ VALUES ('support', '$2a$10$oaIUzti33CXc78VkL3nOJe/cUfHGgwPFaWasXgADnSMTEpoXU.iK.
 INSERT INTO employees (username, password_hash, role, employee_id)
 VALUES ('admin', '$2a$10$oaIUzti33CXc78VkL3nOJe/cUfHGgwPFaWasXgADnSMTEpoXU.iK.', 'ADMIN', 'EMP-000');
 
+-- CRM客户表 (用于AI诊断演示)
+CREATE TABLE IF NOT EXISTS crm_customer (
+    id BIGSERIAL PRIMARY KEY,
+    name VARCHAR(100) NOT NULL,
+    phone VARCHAR(20),
+    company VARCHAR(200),
+    status VARCHAR(20) NOT NULL DEFAULT 'ACTIVE',  -- ACTIVE, FREEZED, PUBLIC_POOL
+    level VARCHAR(20) DEFAULT '普通客户',            -- VIP, 普通客户, 高风险用户
+    owner_id VARCHAR(50),
+    created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+    updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+);
+
+CREATE INDEX idx_customer_name ON crm_customer(name);
+CREATE INDEX idx_customer_phone ON crm_customer(phone);
+CREATE INDEX idx_customer_company ON crm_customer(company);
+
+-- Mock 客户数据 (用于诊断演示)
+INSERT INTO crm_customer (name, phone, company, status, level, owner_id) VALUES
+('张三', '13800138001', '测试公司A', 'FREEZED', '高风险用户', NULL),
+('李四', '13800138002', '测试公司B', 'PUBLIC_POOL', '普通客户', NULL),
+('王五', '13800138003', '测试公司C', 'ACTIVE', 'VIP', 'sales_001');
+
 -- 9. 创建索引
 CREATE INDEX idx_tickets_tenant_user ON tickets(tenant_id, user_id);
 CREATE INDEX idx_tickets_status ON tickets(status);

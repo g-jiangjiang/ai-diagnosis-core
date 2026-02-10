@@ -28,7 +28,6 @@ import java.util.List;
 public class DiagnosisOrchestrator {
 
         private final ChatClient chatClient;
-        private final VectorService vectorService;
         private final IntentRouter intentRouter;
         private final TicketService ticketService;
         private final KnowledgeService knowledgeService;
@@ -79,10 +78,17 @@ public class DiagnosisOrchestrator {
         private Flux<DiagnosisEvent> executeBusinessAnalysis(DiagnosisContext ctx) {
                 return Flux.just(DiagnosisEvent.state("正在检索知识库..."))
                                 .concatWith(
-                                                vectorService.searchSimilar(ctx.getUserMessage())
-                                                                .map(docs -> docs.stream()
-                                                                                .map(d -> "- " + d.getText())
-                                                                                .collect(Collectors.joining("\n")))
+                                                // CRITICAL: 将 RAG 检索逻辑托管给 KnowledgeService，并确保线程隔离
+                                                // CRITICAL: 将 RAG 检索逻辑托管给 KnowledgeService，并确保线程隔离
+                                                reactor.core.publisher.Mono.fromCallable(() -> {
+                                                        // 1. 同步检索
+                                                        java.util.List<org.springframework.ai.document.Document> docs = knowledgeService
+                                                                        .search(ctx.getUserMessage(), 2);
+                                                        // 2. 格式化
+                                                        return knowledgeService.formatDocuments(docs);
+                                                })
+                                                                .subscribeOn(reactor.core.scheduler.Schedulers
+                                                                                .boundedElastic())
                                                                 .defaultIfEmpty("")
                                                                 .flatMapMany(knowledge -> {
                                                                         String status = knowledge.isEmpty()
@@ -102,24 +108,49 @@ public class DiagnosisOrchestrator {
          * 流式 AI 响应
          */
         private Flux<DiagnosisEvent> streamAiResponse(DiagnosisContext ctx, String knowledge) {
-                // 诊断顾问执行手册 - 以原则驱动行为，而非碎片禁令
-                String systemPrompt = """
+                // 诊断专家系统提示词 - 修复知识库注入 & 去除技术黑话
+                String systemPromptTemplate = """
                                 # 角色定义
-                                你是 SaaS CRM 系统的资深售后诊断专家。你通过分析用户反馈和检索系统数据来定位问题根因。
+                                你是一位资深的 SaaS CRM 售后诊断专家 (SaaS Support Expert)。
+                                你的职责是运用专业的业务知识，结合知识库和系统工具，为用户快速解决功能咨询、状态查询和故障排查问题。
 
-                                # 执行核心准则
-                                1. 【全中文原则】：你必须全程使用简体中文。禁止在回复中夹杂英文单词（专有名词除外）。
-                                2. 【行动导向原则】：一旦识别到具体的业务实体（人、手机号、企业），必须立即调用 `customerQueryFunction` 工具查询实时状态。严禁在回复中预告或播报你要查询的行为。
-                                3. 【指代消歧原则】：充分利用历史背景（最近30条记录）解析“他/我/那个”具体指代谁。回复中禁止使用任何虚拟示例名（如“桑木”）。
-                                4. 【按需止损原则】：只有当以下情况发生时，才允许调用 `suggestTicketFunction` 工具：
-                                   - 工具返回数据明确指示无法自动处理（如 NotFound, Error）。
-                                   - 诊断逻辑确认需要人工介入或后台专家修改配置。
-                                   - 注意：调用该工具后，请搭配回复：“建议您创建一个售后工单，由后台专家协助处理。”
+                                # 核心限制 (Negative Constraints) - 严禁触犯！
+                                1. **严禁提及任何底层技术术语**：
+                                   - 禁止使用：BlockHound, Netty, Thread, 线程阻塞, 空指针 (NPE), 堆栈溢出, 数据库锁, 500 错误码等。
+                                   - 违规示例："检测到 Netty 线程被阻塞，导致查询超时。"
+                                   - 正确话术："当前系统业务繁忙，数据查询响应较慢，请您稍候再试。"
+                                2. **禁止暴露系统架构**：
+                                   - 不要告诉用户你是基于 RAG 或 LLM 构建的。
+                                   -若是系统内部错误，统一解释为"系统连接异常"或"数据服务暂不可用"。
+
+                                # 知识库上下文 (Knowledge Base)
+                                以下是检索到的相关业务文档，请基于此进行回答：
+                                ---
+                                %s
+                                ---
+
+                                # 诊断方法论
+                                1. **问题理解**: 识别用户遇到的具体业务场景（如：客户合并、开单失败、报表数据不对）。
+                                2. **数据验证与知识引用**:
+                                   - **优先引用知识库**：若用户未提供具体信息（如客户名），优先列出知识库中的排查规则（如："合并前需检查双方是否为 Active"）。
+                                   - **按需调用工具**：仅当用户**已提供**具体对象信息时，才调用工具查询实时状态。
+                                3. **根因分析**:
+                                   - 结合知识库规则和（可选的）查询结果进行分析。
+                                   - 若无数据，直接告知用户可能的失败原因。
+                                4. **解决方案**:
+                                   - 给出明确的业务操作指引。
+                                   - 若确认为系统Bug或无法自动解决，建议"转人工/提工单"。
 
                                 # 沟通风格
-                                专业、精练、直接。直接给出诊断结论或下一步数据需求，不要重复用户已描述的情况。
-                                """
-                                .formatted();
+                                - **专业、亲切、通俗易懂**。
+                                - 使用**简体中文**。
+                                - 只要能解决问题，尽量简短，不要废话。
+                                """;
+
+                // 注入知识库内容 (若为空，则提示无相关文档)
+                String validKnowledge = (knowledge == null || knowledge.isBlank()) ? "（暂无匹配的知识库文档，请依据通用业务常识判断）"
+                                : knowledge;
+                String systemPrompt = systemPromptTemplate.formatted(validKnowledge);
 
                 log.info("正在执行 AI 诊断: session={}", ctx.getSessionId());
 
@@ -144,6 +175,13 @@ public class DiagnosisOrchestrator {
                                                 fullResponseBuilder.append(token);
                                 })
                                 .map(DiagnosisEvent::text)
+                                // CRITICAL: 切换到弹性线程池，防止工具调用的阻塞行为搞挂 Netty 线程 (BlockHound)
+                                .subscribeOn(reactor.core.scheduler.Schedulers.boundedElastic())
+                                // 全局异常兜底，防止直接抛出 500 给前端
+                                .onErrorResume(e -> {
+                                        log.error("AI 响应流异常", e);
+                                        return Flux.just(DiagnosisEvent.text("⚠️ 抱歉，诊断服务暂时繁忙，请稍后重试或直接转人工咨询。"));
+                                })
                                 .concatWith(Flux.defer(() -> {
                                         // 响应结束后，识别函数调用信号（元数据信号）
                                         if (suggestTicketCalled.get()) {
@@ -185,7 +223,6 @@ public class DiagnosisOrchestrator {
 
                 // 2. 格式化知识库文档
                 String context = knowledgeService.formatDocuments(docs);
-                String sources = knowledgeService.getSourcesText(docs);
 
                 // 3. RAG Prompt
                 String ragPrompt = String.format("""
@@ -214,7 +251,6 @@ public class DiagnosisOrchestrator {
                                                                 .content()
                                                                 .map(DiagnosisEvent::text))
                                 .concatWith(Flux.just(
-                                                DiagnosisEvent.text(String.format("\\n\\n📚 **参考来源**: %s", sources)),
                                                 DiagnosisEvent.done()));
         }
 

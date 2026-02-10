@@ -34,7 +34,7 @@ public class KnowledgeService {
             SearchRequest request = SearchRequest.builder()
                     .query(query)
                     .topK(topK)
-                    .similarityThreshold(0.7) // 相似度阈值，过滤不相关结果
+                    .similarityThreshold(0.6) // 相似度阈值，过滤不相关结果
                     .build();
 
             List<Document> results = vectorStore.similaritySearch(request);

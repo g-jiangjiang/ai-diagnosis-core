@@ -17,9 +17,10 @@ public class AiToolConfig {
      * 函数名 customerQueryFunction 对应 Orchestrator 里的调用名
      */
     @Bean
-    @Description("【核心工具】当对话中出现客户姓名、手机号或公司名时，必须立即调用此工具查询实时档案、状态及潜在冲突原因，以支持业务诊断。")
-    public java.util.function.Function<CustomerTool.Request, CustomerTool.Response> customerQueryFunction() {
-        return new CustomerTool();
+    @Description("【核心工具】当对话中出现客户姓名、手机号或公司名时，调用此工具查询实时档案、状态及潜在冲突原因。若用户提到多个客户(如客户合并场景)，应对每个客户分别调用。")
+    public java.util.function.Function<CustomerTool.Request, CustomerTool.Response> customerQueryFunction(
+            com.jiangjiang.diagnosis.domain.customer.service.CustomerService customerService) {
+        return new CustomerTool(customerService);
     }
 
     /**

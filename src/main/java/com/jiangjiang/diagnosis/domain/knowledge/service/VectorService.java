@@ -3,7 +3,7 @@ package com.jiangjiang.diagnosis.domain.knowledge.service;
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.ai.document.Document;
-import org.springframework.ai.transformer.splitter.TokenTextSplitter;
+import com.jiangjiang.diagnosis.domain.knowledge.component.MarkdownHeaderSplitter;
 import org.springframework.ai.vectorstore.SearchRequest;
 import org.springframework.ai.vectorstore.VectorStore;
 import org.springframework.stereotype.Service;
@@ -27,10 +27,7 @@ public class VectorService {
         return Mono.fromRunnable(() -> {
             log.info(">>> [RAG] Start embedding knowledge...");
             Document rawDoc = new Document(content, metadata);
-            // 优化：显式指定分块大小 (500 tokens) 和重叠 (50 tokens)
-            // 避免单个 Chunk 过大导致 RAG 召回时挤占 Prompt 空间
-            TokenTextSplitter splitter = new TokenTextSplitter(500, 300, 5, 50, true);
-            // 这里的 apply 可能返回 List<Document>
+            MarkdownHeaderSplitter splitter = new MarkdownHeaderSplitter();
             List<Document> splitDocs = splitter.apply(List.of(rawDoc));
             vectorStore.add(splitDocs);
             log.info("<<< [RAG] Stored {} chunks.", splitDocs.size());
