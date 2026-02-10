@@ -208,6 +208,20 @@ public class TicketService {
             ticket.setPriority(TicketPriority.MEDIUM);
         }
 
+        // 6. 计算 SLA 截止时间 (VIP/High=4h, Normal=24h)
+        int slaHours = (ticket.getPriority() == TicketPriority.HIGH) ? 4 : 24;
+        ticket.setSlaDueAt(LocalDateTime.now().plusHours(slaHours));
+
+        // 7. 处理多模态图片附件
+        if (ctx.getImageUrls() != null && !ctx.getImageUrls().isEmpty()) {
+            try {
+                String json = new com.fasterxml.jackson.databind.ObjectMapper().writeValueAsString(ctx.getImageUrls());
+                ticket.setAttachments(io.r2dbc.postgresql.codec.Json.of(json));
+            } catch (Exception e) {
+                log.error("图片附件序列化失败", e);
+            }
+        }
+
         ticket.setModule(TicketModule.OTHER);
         ticket.setIsDeleted(false);
         ticket.setVersion(1);

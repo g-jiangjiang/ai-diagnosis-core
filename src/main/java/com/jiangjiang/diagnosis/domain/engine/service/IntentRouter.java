@@ -64,19 +64,8 @@ public class IntentRouter {
             return Intent.CHIT_CHAT;
         }
 
-        // 1. 创建工单拦截逻辑
+        // 1. 创建工单拦截逻辑 - 只要包含关键词立刻返回，不做内容拦截
         if (CREATE_TICKET_KEYWORDS.stream().anyMatch(input::contains)) {
-            // 首先检查上下文实质性 (历史记录是否全是垃圾信息)
-            if (!hasSubstantialContent(userText)) {
-                return Intent.CHIT_CHAT;
-            }
-
-            // 在上下文有效的前提下，如果是明确指令（动作词+工单）
-            if (input.matches(".*(我要|我想|帮我|提个|建个|提交|创建|新建|准备).*")) {
-                return Intent.CREATE_TICKET;
-            }
-
-            // 或者是普通工单关键词匹配（前面已经过了 hasSubstantialContent 验证了当前或历史有实质内容）
             return Intent.CREATE_TICKET;
         }
 
@@ -138,33 +127,6 @@ public class IntentRouter {
         return false;
     }
 
-    /**
-     * 实质内容检测：判断用户是否提供了有效的问题描述
-     */
-    private boolean hasSubstantialContent(String fullText) {
-        String currentMsg = fullText.contains("===对话记录===") ? fullText.split("===对话记录===")[0] : fullText;
-        String contentOnly = currentMsg.trim();
-        for (String kw : CREATE_TICKET_KEYWORDS) {
-            contentOnly = contentOnly.replace(kw, "");
-        }
-        contentOnly = contentOnly.trim();
-
-        // 如果剩余实质内容（如“无法登录”）具备基本识别价值，不再被 isGibberish 误伤
-        if (contentOnly.length() >= 2 && !isGibberish(contentOnly)) {
-            return true;
-        }
-
-        // 检查历史记录
-        if (fullText.contains("===对话记录===")) {
-            String history = fullText.split("===对话记录===")[1].trim();
-            String cleanHistory = history.replaceAll("\\[(用户|AI助手|用户上传图片)\\]: ", "").replaceAll("\\s+", "");
-
-            // 历史记录足够丰富且具有一定的字符多样性
-            return cleanHistory.length() >= 10 && !isGibberish(cleanHistory)
-                    && cleanHistory.chars().distinct().count() >= 4;
-        }
-
-        return false;
-    }
+    // 移除 hasSubstantialContent 及其私有辅助方法
 
 }

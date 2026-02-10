@@ -39,6 +39,10 @@ public class DiagnosisContext implements Serializable {
     // 扩展字段 (存放比如图片 URL list)
     private Map<String, Object> metadata;
 
+    // 前端传入的图片 URL 列表
+    @Builder.Default
+    private java.util.List<String> imageUrls = new java.util.ArrayList<>();
+
     // 前端直接传入的 AI 分析结果（用于创建工单）
     private String aiAnalysisSummaryInput;
     private String aiAnalysisInput; // 详细分析

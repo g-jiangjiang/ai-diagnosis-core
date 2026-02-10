@@ -53,7 +53,7 @@ spring:
     aws:
       s3:
         endpoint: http://localhost:9000
-        public-endpoint: https://659a265c.r29.cpolar.top
+        public-endpoint: https://249ace26.r29.cpolar.top
         access-key: minioadmin
         secret-key: minioadmin
         bucket: diagnosis-files

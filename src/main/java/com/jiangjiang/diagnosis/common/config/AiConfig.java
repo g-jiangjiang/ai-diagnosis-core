@@ -3,6 +3,8 @@ package com.jiangjiang.diagnosis.common.config;
 import org.springframework.context.annotation.Bean;
 import org.springframework.context.annotation.Configuration;
 import org.springframework.web.client.RestClient;
+import org.springframework.ai.chat.memory.ChatMemory;
+import org.springframework.ai.chat.memory.InMemoryChatMemory;
 
 @Configuration
 public class AiConfig {
@@ -16,4 +18,5 @@ public class AiConfig {
     public RestClient.Builder restClientBuilder() {
         return RestClient.builder();
     }
+
 }
