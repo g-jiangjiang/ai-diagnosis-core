@@ -108,26 +108,9 @@ public class TicketService {
         ticket.setUserId(ctx.getUserId());
 
         String userMsg = ctx.getUserMessage();
-        String titleSource = userMsg;
+        String titleSource = null;
 
-        // 优先使用前端传入的结构化问题描述
-        if (ctx.getUserProblemInput() != null && !ctx.getUserProblemInput().isEmpty()) {
-            titleSource = ctx.getUserProblemInput();
-        } else if (userMsg != null && userMsg.contains("===对话记录===")) {
-            titleSource = userMsg.split("===对话记录===")[0].replace("我要创建工单", "").trim();
-        } else if ("我要创建工单".equals(userMsg)) {
-            titleSource = "售后工单请求";
-        }
-
-        if (titleSource == null || titleSource.isBlank()) {
-            titleSource = "用户工单请求";
-        }
-        // 设置工单标题
-        ticket.setTitle(titleSource.length() > 50 ? titleSource.substring(0, 50) + "..." : titleSource);
-
-        // 1. 设置原始描述 (仅保留用户问题核心)
-        // 提取用户所有说过的话，不包含AI回复，不包含建工单
-        StringBuilder allUserMessages = new StringBuilder();
+        // 1. 优先从对话历史中提取用户第一句话作为标题
         String history = "";
         if (ctx.getMetadata() != null) {
             history = (String) ctx.getMetadata().get("conversationHistory");
@@ -135,6 +118,46 @@ public class TicketService {
         if (history == null || history.isEmpty()) {
             history = userMsg;
         }
+        
+        // 提取用户第一句话作为标题
+        if (history != null && !history.isEmpty()) {
+            String[] lines = history.split("\n");
+            for (String line : lines) {
+                line = line.trim();
+                if (line.startsWith("[用户]:")) {
+                    String userContent = line.substring("[用户]:".length()).trim();
+                    // 过滤掉建工单关键词，找到第一个有效用户发言
+                    if (!userContent.equals("建工单") && !userContent.contains("我要建工单") && 
+                        !userContent.contains("帮我建工单") && !userContent.contains("创建工单")) {
+                        titleSource = userContent;
+                        break;
+                    }
+                }
+            }
+        }
+
+        // 2. 如果没有找到用户第一句话，使用其他备选方案
+        if (titleSource == null || titleSource.isBlank()) {
+            // 优先使用前端传入的结构化问题描述
+            if (ctx.getUserProblemInput() != null && !ctx.getUserProblemInput().isEmpty()) {
+                titleSource = ctx.getUserProblemInput();
+            } else if (userMsg != null && userMsg.contains("===对话记录===")) {
+                titleSource = userMsg.split("===对话记录===")[0].replace("我要创建工单", "").trim();
+            } else if ("我要创建工单".equals(userMsg)) {
+                titleSource = "售后工单请求";
+            }
+        }
+
+        // 3. 最终兜底
+        if (titleSource == null || titleSource.isBlank()) {
+            titleSource = "用户工单请求";
+        }
+        // 设置工单标题（限制长度）
+        ticket.setTitle(titleSource.length() > 50 ? titleSource.substring(0, 50) + "..." : titleSource);
+
+        // 1. 设置原始描述 (仅保留用户问题核心)
+        // 提取用户所有说过的话，不包含AI回复，不包含建工单
+        StringBuilder allUserMessages = new StringBuilder();
         
         if (history != null && !history.isEmpty()) {
             String[] lines = history.split("\n");
