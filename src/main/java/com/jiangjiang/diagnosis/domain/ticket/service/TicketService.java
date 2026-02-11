@@ -15,6 +15,7 @@ import org.springframework.stereotype.Service;
 import reactor.core.publisher.Flux;
 import reactor.core.publisher.Mono;
 
+import java.math.BigDecimal;
 import java.time.LocalDateTime;
 
 /**
@@ -96,10 +97,10 @@ public class TicketService {
     }
 
     /**
-     * 从AI诊断上下文创建工单 - 携带完整对话内容
+     * 从AI诊断上下文创建初始工单 (不包含 AI 分析结果)
      */
-    public Mono<Ticket> createTicketFromDiagnosis(DiagnosisContext ctx) {
-        log.info(">>> 从诊断上下文创建工单, 用户ID: {}", ctx.getUserId());
+    public Mono<Ticket> createInitialTicketFromDiagnosis(DiagnosisContext ctx) {
+        log.info(">>> 从诊断上下文创建初始工单, 用户ID: {}", ctx.getUserId());
 
         Ticket ticket = new Ticket();
         ticket.setTenantCode(ctx.getTenantCode() != null ? ctx.getTenantCode() : "DEFAULT");
@@ -125,18 +126,8 @@ public class TicketService {
         ticket.setTitle(titleSource.length() > 50 ? titleSource.substring(0, 50) + "..." : titleSource);
 
         // 1. 设置原始描述 (仅保留用户问题核心)
-        String userProblem = ctx.getUserProblemInput();
-        if (userProblem == null || userProblem.isEmpty()) {
-            // 如果前端没有显式传递提取好的问题，则从原始消息中剥离对话记录标记作为描述
-            if (userMsg != null && userMsg.contains("===对话记录===")) {
-                userProblem = userMsg.split("===对话记录===")[0].trim();
-            } else {
-                userProblem = userMsg;
-            }
-        }
-        ticket.setDescription(userProblem);
-
-        // 2. 设置完整对话记录 (优先使用显式传递的历史，否则使用原始消息)
+        // 提取用户所有说过的话，不包含AI回复，不包含建工单
+        StringBuilder allUserMessages = new StringBuilder();
         String history = "";
         if (ctx.getMetadata() != null) {
             history = (String) ctx.getMetadata().get("conversationHistory");
@@ -144,60 +135,38 @@ public class TicketService {
         if (history == null || history.isEmpty()) {
             history = userMsg;
         }
-        ticket.setConversationHistory(history);
-
-        // 3. 提取 AI 分析详情
-        String aiAnalysis = ctx.getAiAnalysisInput();
-        if (aiAnalysis == null)
-            aiAnalysis = "";
-
-        if (aiAnalysis.isEmpty() && history != null && history.contains("[AI助手]:")) {
-            // 尝试从对话历史中提取最后一条 AI 回复
-            String[] parts = history.split("\\[AI助手\\]:");
-            if (parts.length > 1) {
-                String lastAiReply = parts[parts.length - 1].trim();
-                if (lastAiReply.contains("[用户]:")) {
-                    lastAiReply = lastAiReply.split("\\[用户\\]:")[0].trim();
+        
+        if (history != null && !history.isEmpty()) {
+            String[] lines = history.split("\n");
+            for (String line : lines) {
+                line = line.trim();
+                if (line.startsWith("[用户]:")) {
+                    String userContent = line.substring("[用户]:".length()).trim();
+                    // 过滤掉建工单关键词
+                    if (!userContent.equals("建工单") && !userContent.contains("我要建工单") && 
+                        !userContent.contains("帮我建工单") && !userContent.contains("创建工单")) {
+                        allUserMessages.append(userContent).append("\n");
+                    }
                 }
-                aiAnalysis = lastAiReply;
             }
         }
-        if (aiAnalysis == null || aiAnalysis.isEmpty()) {
-            aiAnalysis = ctx.getAiAnalysisSummary();
+        
+        String description = allUserMessages.toString().trim();
+        if (description.isEmpty()) {
+             // Fallback to titleSource or userMsg if extraction fails
+             description = titleSource;
         }
+        ticket.setDescription(description);
 
-        // 4. 提取建议方案
-        String suggestedSolution = ctx.getSuggestedSolutionInput();
-        if (suggestedSolution == null || suggestedSolution.isEmpty()) {
-            suggestedSolution = ctx.getSuggestedSolution();
-        }
-        if ((suggestedSolution == null || suggestedSolution.isEmpty()) && aiAnalysis != null) {
-            suggestedSolution = aiAnalysis;
-        }
+        // 2. 设置完整对话记录
+        ticket.setConversationHistory(history);
 
-        // 5. 其他 AI 字段
-        String aiAnalysisSummary = ctx.getAiAnalysisSummaryInput();
-        if (aiAnalysisSummary == null && aiAnalysis != null) {
-            aiAnalysisSummary = aiAnalysis.length() > 100 ? aiAnalysis.substring(0, 97) + "..." : aiAnalysis;
-        }
-
-        String possibleRootCause = ctx.getPossibleRootCauseInput();
-        if (possibleRootCause == null || possibleRootCause.isEmpty()) {
-            possibleRootCause = "需人工进一步排查";
-        }
-
-        java.math.BigDecimal confidenceScore = java.math.BigDecimal.valueOf(0.85); // Default
-        if (ctx.getConfidenceScoreInput() != null) {
-            confidenceScore = java.math.BigDecimal.valueOf(ctx.getConfidenceScoreInput());
-        } else if (ctx.getConfidenceScore() != null) {
-            confidenceScore = java.math.BigDecimal.valueOf(ctx.getConfidenceScore());
-        }
-
-        ticket.setAiAnalysis(aiAnalysis);
-        ticket.setAiAnalysisSummary(aiAnalysisSummary);
-        ticket.setSuggestedSolution(suggestedSolution);
-        ticket.setPossibleRootCause(possibleRootCause);
-        ticket.setConfidenceScore(confidenceScore);
+        // 3. AI 字段留空，等待异步填充
+        ticket.setAiAnalysis(null);
+        ticket.setAiAnalysisSummary(null);
+        ticket.setSuggestedSolution(null);
+        ticket.setPossibleRootCause(null);
+        ticket.setConfidenceScore(null);
 
         ticket.setStatus("PENDING");
 
@@ -208,11 +177,11 @@ public class TicketService {
             ticket.setPriority(TicketPriority.MEDIUM);
         }
 
-        // 6. 计算 SLA 截止时间 (VIP/High=4h, Normal=24h)
+        // 4. 计算 SLA 截止时间 (VIP/High=4h, Normal=24h)
         int slaHours = (ticket.getPriority() == TicketPriority.HIGH) ? 4 : 24;
         ticket.setSlaDueAt(LocalDateTime.now().plusHours(slaHours));
 
-        // 7. 处理多模态图片附件
+        // 5. 处理多模态图片附件
         if (ctx.getImageUrls() != null && !ctx.getImageUrls().isEmpty()) {
             try {
                 String json = new com.fasterxml.jackson.databind.ObjectMapper().writeValueAsString(ctx.getImageUrls());
@@ -231,6 +200,27 @@ public class TicketService {
         ticket.setSource("AI_AGENT");
 
         return createTicket(ticket);
+    }
+
+    /**
+     * 更新工单的 AI 分析结果
+     */
+    public Mono<Ticket> updateTicketAnalysis(Long ticketId, String aiAnalysis, String suggestedSolution, String possibleRootCause, BigDecimal confidenceScore) {
+        return ticketRepository.findById(ticketId)
+                .flatMap(ticket -> {
+                    ticket.setAiAnalysis(aiAnalysis);
+                    // 自动截取 summary
+                    if (aiAnalysis != null) {
+                        ticket.setAiAnalysisSummary(aiAnalysis.length() > 100 ? aiAnalysis.substring(0, 97) + "..." : aiAnalysis);
+                    }
+                    ticket.setSuggestedSolution(suggestedSolution);
+                    ticket.setPossibleRootCause(possibleRootCause);
+                    if (confidenceScore != null) {
+                        ticket.setConfidenceScore(confidenceScore);
+                    }
+                    ticket.setUpdatedAt(LocalDateTime.now());
+                    return ticketRepository.save(ticket);
+                });
     }
 
     /**

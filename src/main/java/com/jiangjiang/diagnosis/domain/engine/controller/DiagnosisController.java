@@ -9,6 +9,8 @@ import org.springframework.http.MediaType;
 import org.springframework.web.bind.annotation.*;
 import reactor.core.publisher.Flux;
 
+import java.util.HashMap;
+import java.util.Map;
 import java.util.UUID;
 
 @Slf4j
@@ -30,8 +32,20 @@ public class DiagnosisController {
 
         String rawMessage = request.getMessage();
         String pureMessage = rawMessage;
+        String conversationHistory = null;
+        
         if (rawMessage != null && rawMessage.contains("===对话记录===")) {
-            pureMessage = rawMessage.split("===对话记录===")[0].trim();
+            String[] parts = rawMessage.split("===对话记录===");
+            pureMessage = parts[0].trim();
+            if (parts.length > 1) {
+                conversationHistory = parts[1].trim();
+            }
+        }
+
+        // 构建metadata用于传递对话历史
+        Map<String, Object> metadata = new HashMap<>();
+        if (conversationHistory != null && !conversationHistory.isEmpty()) {
+            metadata.put("conversationHistory", conversationHistory);
         }
 
         DiagnosisContext ctx = DiagnosisContext.builder()
@@ -47,6 +61,7 @@ public class DiagnosisController {
                 .suggestedSolutionInput(request.getSuggestedSolution())
                 .possibleRootCauseInput(request.getPossibleRootCause())
                 .confidenceScoreInput(request.getConfidenceScore())
+                .metadata(metadata)
                 .build();
 
         return diagnosisOrchestrator.diagnoseStream(ctx);

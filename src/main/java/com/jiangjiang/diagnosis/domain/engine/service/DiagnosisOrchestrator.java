@@ -151,8 +151,10 @@ public class DiagnosisOrchestrator {
                                    - 若无数据，直接告知用户可能的失败原因。
                                 4. **解决方案**:
                                    - 给出明确的业务操作指引。
-                                   - 给出明确的业务操作指引。
                                    - 若确认为系统Bug或无法自动解决，建议"转人工/提工单"。
+                                5. **主动触发信标**:
+                                   - 当知识库无法解决问题时，**主动调用suggestTicket函数**触发前端显示"创建工单"按钮。
+                                   - 当对话轮次超过5轮仍未解决时，**主动调用suggestTicket函数**触发前端显示"创建工单"按钮。
 
                                 %s
 
@@ -208,7 +210,7 @@ public class DiagnosisOrchestrator {
                                 // 全局异常兜底，防止直接抛出 500 给前端
                                 .onErrorResume(e -> {
                                         log.error("AI 响应流异常", e);
-                                        return Flux.just(DiagnosisEvent.text("⚠️ 抱歉，诊断服务暂时繁忙，请稍后重试或直接转人工咨询。"));
+                                        return Flux.just(DiagnosisEvent.text("抱歉，诊断服务暂时繁忙，请稍后重试或直接转人工咨询。"));
                                 })
                                 .concatWith(Flux.defer(() -> {
                                         // 响应结束后，识别函数调用信号（元数据信号）
@@ -297,6 +299,7 @@ public class DiagnosisOrchestrator {
 
         /**
          * 处理创建工单请求 - 智能判断上下文
+         * 新逻辑：先创建初始工单并返回，然后后台异步进行AI分析填充字段
          */
         private Flux<DiagnosisEvent> handleCreateTicket(DiagnosisContext ctx) {
                 log.info(">>> 用户请求创建工单...");
@@ -310,34 +313,51 @@ public class DiagnosisOrchestrator {
                                                         "好的。为了更准确地为您创建工单，请简要描述您遇到的业务问题（例如：“客户张三无法合并”），收到后我将立即为您办理。"));
                 }
 
-                // 2. 上下文充足，自动总结并创建
-                log.info(">>> 上下文充足，开始自动创建工单...");
-                return Flux.just(DiagnosisEvent.state("正在分析对话历史并创建工单..."))
+                // 2. 上下文充足，创建初始工单并返回
+                log.info(">>> 上下文充足，开始创建初始工单...");
+                return Flux.just(DiagnosisEvent.state("正在创建工单..."))
                                 .concatWith(
-                                                ticketService.createTicketFromDiagnosis(ctx)
-                                                                .doOnNext(ticket -> log.info(">>> 工单创建成功: {} - {}",
+                                                ticketService.createInitialTicketFromDiagnosis(ctx)
+                                                                .doOnNext(ticket -> log.info(">>> 初始工单创建成功: {} - {}",
                                                                                 ticket.getId(), ticket.getTicketNo()))
-                                                                .flatMapMany(ticket -> Flux.just(
-                                                                                DiagnosisEvent.text("已为您创建工单。编号："
-                                                                                                + ticket.getTicketNo()
-                                                                                                + "。"),
-                                                                                DiagnosisEvent.builder()
-                                                                                                .type(DiagnosisEvent.Type.TICKET)
-                                                                                                .content("工单已创建")
-                                                                                                .metadata(java.util.Map
-                                                                                                                .of(
-                                                                                                                                "ticketId",
-                                                                                                                                (Object) ticket.getId(),
-                                                                                                                                "ticketNo",
-                                                                                                                                (Object) ticket.getTicketNo()))
-                                                                                                .build())));
+                                                                .flatMapMany(ticket -> {
+                                                                        // 立即返回工单信息给前端
+                                                                        Flux<DiagnosisEvent> response = Flux.just(
+                                                                                        DiagnosisEvent.text("已为您创建工单。编号："
+                                                                                                        + ticket.getTicketNo()
+                                                                                                        + "。"),
+                                                                                        DiagnosisEvent.builder()
+                                                                                                        .type(DiagnosisEvent.Type.TICKET)
+                                                                                                        .content("工单已创建")
+                                                                                                        .metadata(java.util.Map
+                                                                                                                        .of(
+                                                                                                                                        "ticketId",
+                                                                                                                                        (Object) ticket.getId(),
+                                                                                                                                        "ticketNo",
+                                                                                                                                        (Object) ticket.getTicketNo()))
+                                                                                                        .build()
+                                                                        );
+                                                                        
+                                                                        // 后台异步进行AI分析并填充字段
+                                                                        performAiAnalysisAndUpdateTicket(ticket, ctx)
+                                                                                .subscribeOn(reactor.core.scheduler.Schedulers.boundedElastic())
+                                                                                .subscribe(
+                                                                                        updatedTicket -> log.info(">>> 工单AI分析完成: {}", updatedTicket.getId()),
+                                                                                        error -> log.error(">>> 工单AI分析失败", error)
+                                                                                );
+                                                                        
+                                                                        return response;
+                                                                }));
         }
 
         /**
          * 判断上下文是否足以创建工单
          * 规则:
          * 1. 有前端传递的结构化问题描述
-         * 2. 或: 有效对话轮次 > 3 (排除本次)
+         * 2. 或: 有效对话轮次 >= 2 (排除本次)
+         * 3. 或: 当前消息内容较长（超过8个字符且非指令性）
+         * 4. 或: 用户明确要求创建工单且轮次 >= 2
+         * 5. 或: 兜底保护 - 对话轮次 >= 5
          */
         private boolean isContextSufficient(DiagnosisContext ctx) {
                 // A. 前端显式传入了问题
@@ -345,30 +365,36 @@ public class DiagnosisOrchestrator {
                         return true;
                 }
 
-                // B. 当前输入很长，本身就是描述
+                // B. 计算对话轮次
+                int conversationRounds = calculateConversationRounds(ctx);
+                log.info(">>> 当前对话轮次: {}", conversationRounds);
+
+                // C. 用户明确要求创建工单且轮次 >= 2
                 String currentMsg = ctx.getUserMessage();
-                // 简单去除关键词后检查长度
-                String contentOnly = currentMsg.replaceAll("(建工单|创建工单|提单|帮我)", "").trim();
+                boolean userRequestedTicket = (currentMsg.contains("建工单") || 
+                        currentMsg.contains("创建工单") || 
+                        currentMsg.contains("我要工单") ||
+                        currentMsg.contains("人工")) && 
+                        conversationRounds >= 2;
+                
+                if (userRequestedTicket) {
+                        return true;
+                }
+
+                // D. 兜底保护 - 对话轮次 >= 5
+                if (conversationRounds >= 5) {
+                        return true;
+                }
+
+                // E. 当前输入很长，本身就是描述
+                String contentOnly = currentMsg.replaceAll("(建工单|创建工单|提单|帮我|我要创建工单)", "").trim();
                 if (contentOnly.length() > 8) {
                         return true;
                 }
 
-                // C. 检查历史轮次
-                String rawDiff = ctx.getRawUserMessage();
-                if (rawDiff != null && rawDiff.contains("===对话记录===")) {
-                        try {
-                                String historyBlock = rawDiff.split("===对话记录===")[1];
-                                // 简单统计 [用户]: 或 [AI助手]: 的出现次数
-                                long turnCount = java.util.regex.Pattern.compile("\\[(用户|AI助手)\\]:")
-                                                .matcher(historyBlock).results().count();
-                                // 每一组对话算2个标记，所以 > 3轮大约是 count > 6
-                                log.info(">>> 历史对话标记数: {}", turnCount);
-                                if (turnCount >= 6) { // 3轮 * 2
-                                        return true;
-                                }
-                        } catch (Exception e) {
-                                log.warn("解析历史轮次失败", e);
-                        }
+                // F. 检查历史轮次（原有逻辑）
+                if (conversationRounds >= 2) {
+                        return true;
                 }
 
                 return false;
@@ -411,5 +437,118 @@ public class DiagnosisOrchestrator {
                 return Flux.just(
                                 DiagnosisEvent.state("快速路径: 敏感话题拦截"),
                                 DiagnosisEvent.text("抱歉，我无法回答与系统安全或敏感数据相关的问题。如需帮助，请联系管理员。"));
+        }
+
+        /**
+         * 检查是否满足自动创建工单的条件
+         * 规则:
+         * 1. 用户有效对话轮次 >= 5 轮（兜底保护）
+         * 2. 用户明确要求创建工单且轮次 >= 2
+         * 3. AI判断需要升级（通过函数调用）
+         */
+        private boolean checkAutoCreateTicketConditions(DiagnosisContext ctx) {
+                String userMessage = ctx.getUserMessage();
+                
+                // 计算有效对话轮次
+                int conversationRounds = calculateConversationRounds(ctx);
+                log.info(">>> 当前对话轮次: {}", conversationRounds);
+                
+                // 条件1: 用户明确要求创建工单且轮次 >= 2
+                boolean userRequestedTicket = (userMessage.contains("建工单") || 
+                        userMessage.contains("创建工单") || 
+                        userMessage.contains("我要工单") ||
+                        userMessage.contains("人工")) && 
+                        conversationRounds >= 2;
+                
+                // 条件2: 兜底保护 - 对话轮次 >= 5
+                boolean conversationTooLong = conversationRounds >= 5;
+                
+                // 条件3: 上下文充足（已有实现）
+                boolean contextSufficient = isContextSufficient(ctx);
+                
+                log.info(">>> 自动工单条件检查 - 用户请求: {}, 轮次过多: {}, 上下文充足: {}", 
+                        userRequestedTicket, conversationTooLong, contextSufficient);
+                
+                return userRequestedTicket || conversationTooLong || contextSufficient;
+        }
+
+        /**
+         * 计算有效对话轮次
+         */
+        private int calculateConversationRounds(DiagnosisContext ctx) {
+                String rawDiff = ctx.getRawUserMessage();
+                if (rawDiff != null && rawDiff.contains("===对话记录===")) {
+                        try {
+                                String historyBlock = rawDiff.split("===对话记录===")[1];
+                                // 统计用户消息数量（每轮对话用户发一条）
+                                long userMessageCount = java.util.regex.Pattern.compile("\\[用户\\]:")
+                                                .matcher(historyBlock).results().count();
+                                return (int) userMessageCount;
+                        } catch (Exception e) {
+                                log.warn("计算对话轮次失败", e);
+                        }
+                }
+                return 0;
+        }
+
+        /**
+         * 异步执行 AI 分析并更新工单
+         */
+        private reactor.core.publisher.Mono<com.jiangjiang.diagnosis.domain.ticket.entity.Ticket> performAiAnalysisAndUpdateTicket(
+                com.jiangjiang.diagnosis.domain.ticket.entity.Ticket ticket, DiagnosisContext ctx) {
+            
+            String history = ticket.getConversationHistory();
+            if (history == null || history.isEmpty()) {
+                history = ctx.getUserMessage();
+            }
+    
+            String prompt = String.format("""
+                    请分析以下客服对话记录，并生成工单分析字段。
+                    
+                    对话记录：
+                    %s
+                    
+                    请返回 JSON 格式，包含以下字段：
+                    1. ai_analysis: AI对问题的详细分析（中文）
+                    2. suggested_solution: 建议解决方案（中文）
+                    3. possible_root_cause: 可能的根本原因（中文）
+                    4. confidence_score: 置信度（0.0-1.0）
+                    
+                    注意：
+                    - 必须使用纯中文回答，禁止使用 Netty, Thread 等技术术语。
+                    - ai_analysis 应该包含对用户问题的完整理解和分析。
+                    - 仅返回 JSON 字符串，不要包含 Markdown 格式标记。
+                    """, history);
+    
+            return chatClient.prompt()
+                    .user(prompt)
+                    .stream()
+                    .content()
+                    .collectList()
+                    .map(list -> String.join("", list))
+                    .flatMap(jsonStr -> {
+                        try {
+                            String cleanJson = jsonStr.replaceAll("```json", "").replaceAll("```", "").trim();
+                            // 简单的容错处理，找到第一个 { 和最后一个 }
+                            int start = cleanJson.indexOf("{");
+                            int end = cleanJson.lastIndexOf("}");
+                            if (start >= 0 && end > start) {
+                                cleanJson = cleanJson.substring(start, end + 1);
+                            }
+                            
+                            com.fasterxml.jackson.databind.ObjectMapper mapper = new com.fasterxml.jackson.databind.ObjectMapper();
+                            com.fasterxml.jackson.databind.JsonNode root = mapper.readTree(cleanJson);
+                            
+                            String aiAnalysis = root.path("ai_analysis").asText("");
+                            String suggestedSolution = root.path("suggested_solution").asText("");
+                            String possibleRootCause = root.path("possible_root_cause").asText("");
+                            java.math.BigDecimal confidenceScore = java.math.BigDecimal.valueOf(root.path("confidence_score").asDouble(0.85));
+                            
+                            return ticketService.updateTicketAnalysis(ticket.getId(), aiAnalysis, suggestedSolution, possibleRootCause, confidenceScore);
+                        } catch (Exception e) {
+                            log.error("解析 AI 分析结果失败: {}", jsonStr, e);
+                            return reactor.core.publisher.Mono.just(ticket);
+                        }
+                    });
         }
 }
