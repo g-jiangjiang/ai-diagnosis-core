@@ -214,11 +214,11 @@ public class DiagnosisOrchestrator {
                                 })
                                 .concatWith(Flux.defer(() -> {
                                         // 响应结束后，识别函数调用信号（元数据信号）
-                                        if (suggestTicketCalled.get()) {
+                                        if (suggestTicketCalled.get() || checkAutoCreateTicketConditions(ctx)) {
                                                 return Flux.just(DiagnosisEvent.builder()
                                                                 .type(DiagnosisEvent.Type.TEXT)
                                                                 .content("") // 仅传递信号，不追回文本
-                                                                .metadata(java.util.Map.of("suggestTicket", true))
+                                                                .metadata(java.util.Map.of("showHandover", true))
                                                                 .build());
                                         }
                                         return Flux.empty();
